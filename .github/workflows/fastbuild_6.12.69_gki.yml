@@ -422,6 +422,26 @@ jobs:
             grep -q 'kernelsu' ./common/drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> ./common/drivers/Makefile
             grep -q 'drivers/kernelsu/Kconfig' ./common/drivers/Kconfig || sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' ./common/drivers/Kconfig
             # include 路径兜底在 if/elif 链之后统一处理（见下方 ksu-include-hardening）
+            # v2.4.0 的 SUSFS 补丁在 fs/exec.c 引用了 preinit 入口；preinit 关闭时这两个符号不存在，
+            # 这里补一个桩（与未启用 SUSFS Inline 时的真实实现等价：直接 return 0），避免 vmlinux 链接失败
+            printf '%s\n' \
+              '#include <linux/binfmts.h>' \
+              '#include <linux/fs.h>' \
+              '#include <linux/namei.h>' \
+              '' \
+              '#ifdef KSU_NO_PREINIT' \
+              'int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user)' \
+              '{' \
+              '	return 0;' \
+              '}' \
+              '' \
+              'int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user, int *flags, int *retval, int *preinit_fd)' \
+              '{' \
+              '	return 0;' \
+              '}' \
+              '#endif' > ./KernelSU/kernel/preinit_stub.c
+            grep -q 'preinit_stub.o' ./KernelSU/kernel/Kbuild || printf '\nkernelsu-objs += preinit_stub.o\n' >> ./KernelSU/kernel/Kbuild
+            echo "已为 FinaSU 添加 preinit 桩（preinit 关闭时链接不再缺符号）"
             # FinaSU 内核会校验管理器 APK 的签名；Kbuild 里的默认值是上游占位值（0x033b/c371…，属 KernelSU 官方管理器），
             # 与 FinaSU 正式管理器不匹配，必须传入其真实证书大小与 SHA256，否则管理器会报「驱动不可用」。
             # 下列取值由 FinaSU v1.6.1 正式版 APK 的 APK Signing Block 提取（DER 证书 size / sha256）；换签名 key 时需同步更新。
