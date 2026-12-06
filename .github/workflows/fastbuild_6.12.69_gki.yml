@@ -12,10 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'KernelSU分支(BakaSU/SukiSU Ultra/FinaSU/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
+        description: 'KernelSU分支(FinaSU/BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/无内置KSU,默认FinaSU)'
         required: true
         type: choice
-        default: 'bakasu'
+        default: 'finasu'
         options:
           - 'bakasu'
           - 'sukisu'
@@ -39,10 +39,10 @@ on:
         type: boolean
         default: 'false'
       preinit_enable:
-        description: '是否启用FinaSU preinit(开机早期由驱动执行 su 脚本, 需要 usr/include; 若卡米请先保持关闭排查)'
+        description: '是否启用FinaSU preinit(开机早期由驱动执行 su 脚本, 需要 usr/include; 默认启用)'
         required: false
         type: boolean
-        default: 'false'
+        default: 'true'
       lz4_enable:
         description: '是否安装 lz4 1.10.0+zstd 1.5.7 补丁'
         required: true
@@ -506,14 +506,33 @@ jobs:
             cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
             cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
             cd ./common
-            if ! patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch; then
+            # OKI 的 show_smaps_rollup() 是 do-while + VMA_ITERATOR 结构，上游补丁的两个 hunk 无法定位，
+            # patch 只能靠 fuzz 3 硬塞，实测会导致开机早期读 smaps_rollup 时卡死。这里先剔除这两个 hunk，
+            # 稍后用适配 OKI 结构的正确实现手工插入。
+            SUSFS_PATCH=50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
+            awk '/^@@/ { skip = ($0 ~ /show_smaps_rollup/) } /^(---|\+\+\+|diff )/ { skip = 0 } !skip { print }' \
+              "$SUSFS_PATCH" > "$SUSFS_PATCH.filtered" && mv "$SUSFS_PATCH.filtered" "$SUSFS_PATCH"
+            if ! patch -p1 -F 3 < "$SUSFS_PATCH" > /tmp/susfs-patch.log 2>&1; then
+              tail -30 /tmp/susfs-patch.log || true
               echo "::warning::susfs 内核侧补丁有 hunk 未应用（源码可能已包含或已变化）"
               if [ "$SUSFS_NEEDS_V240" = "1" ]; then
                 echo "::error::v2.4.0 补丁未完整应用，SUSFS 类型注册会缺失，直接中止"
                 exit 1
               fi
             fi
+            if grep -q 'with fuzz' /tmp/susfs-patch.log; then
+              echo "::warning::以下 SUSFS hunk 依靠 fuzz 落地，可能语义错位："
+              grep 'with fuzz' /tmp/susfs-patch.log || true
+            fi
             cd ..
+            # 植入适配 OKI do-while 结构的 SUS_MAP 钩子（等价于上游意图：命中 sus_map 的 VMA 跳过统计）
+            perl -0pi -e 's/\t\tsmap_gather_stats\(vma, &mss, 0\);\n\t\tlast_vma_end = vma->vm_end;/\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\tgoto bypass_orig_flow;\n\t\t#endif\n\t\tsmap_gather_stats(vma, &mss, 0);\n\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nbypass_orig_flow:\n\t\t#endif\n\t\tlast_vma_end = vma->vm_end;/' ./common/fs/proc/task_mmu.c
+            if grep -q 'bypass_orig_flow' ./common/fs/proc/task_mmu.c; then
+              echo "已在 show_smaps_rollup 中植入 OKI 适配的 SUS_MAP 钩子"
+            else
+              echo "::error::smaps_rollup 钩子植入失败（OKI 源码结构可能已变化）"
+              exit 1
+            fi
             # v2.4.0 契约下必须确认补丁真的提供了类型注册接口（实现体在 fs/susfs.c，头文件里没有声明），
             # 否则 sync-up 的反检测修复等于没编进去
             if [ "$SUSFS_NEEDS_V240" = "1" ] && ! grep -qs 'susfs_add_sus_type' ./common/fs/susfs.c ./common/include/linux/susfs.h; then
@@ -576,13 +595,6 @@ jobs:
           echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
-          # OKI 树的 show_smaps_rollup() 是 do-while + VMA_ITERATOR 结构，与上游 v2.4.0 补丁预期的
-          # for 循环不同，两个相关 hunk 只能以 fuzz 3 硬塞进去；实测会在开机早期读 smaps_rollup 时
-          # 死循环/卡死（无限卡米）。在补丁适配完成前先关掉该功能。
-          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
-            echo "CONFIG_KSU_SUSFS_SUS_MAP=n" >> ./common/arch/arm64/configs/gki_defconfig
-            echo "已临时关闭 CONFIG_KSU_SUSFS_SUS_MAP（规避 smaps_rollup 卡死）"
-          fi
           
       - name: 添加 KSU & 其他配置项
         run: |
