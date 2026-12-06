@@ -38,6 +38,11 @@ on:
         required: true
         type: boolean
         default: 'false'
+      preinit_enable:
+        description: '是否启用FinaSU preinit(开机早期由驱动执行 su 脚本, 需要 usr/include; 若卡米请先保持关闭排查)'
+        required: false
+        type: boolean
+        default: 'false'
       lz4_enable:
         description: '是否安装 lz4 1.10.0+zstd 1.5.7 补丁'
         required: true
@@ -579,9 +584,13 @@ jobs:
           # 禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
           # 跳过将 uapi 标准头安装到 usr/include 以节省编译时间；
-          # 但 FinaSU 的内置编译依赖 usr/include（preinit 与部分 uapi 头），必须保持 =y
+          # FinaSU 只有启用 preinit 时才需要 usr/include，默认关闭以便排查开机问题
           if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
-            echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            if [[ "${{ github.event.inputs.preinit_enable }}" == "true" ]]; then
+              echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+            else
+              echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+            fi
             # FinaSU 官方文档要求的依赖项
             echo "CONFIG_KPROBES=y" >> ./common/arch/arm64/configs/gki_defconfig
             echo "CONFIG_KALLSYMS_ALL=y" >> ./common/arch/arm64/configs/gki_defconfig
