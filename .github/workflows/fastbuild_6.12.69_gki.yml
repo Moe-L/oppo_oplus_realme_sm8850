@@ -487,7 +487,9 @@ jobs:
             #   2) 仅引用 CMD_SUSFS_SET_PRIORITY_UID_FILTER → cctv18 fork 的 -dev 分支；
             #   3) 其余 → cctv18 fork 稳定分支。
             SUSFS_NEEDS_V240=0
-            if grep -Rqs 'susfs_add_sus_type' ./KernelSU ./KernelSU-Next 2>/dev/null; then
+            # 只认「真正调用」susfs_add_sus_type(...) 的源码（FinaSU 用 #ifdef 守卫、BakaSU sync-up 直接调用），
+            # 避免仅声明/注释里出现该名字就误判。
+            if grep -rqE '^[[:space:]]*susfs_add_sus_type\(' ./KernelSU ./KernelSU-Next 2>/dev/null; then
               SUSFS_NEEDS_V240=1
               SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
               SUSFS_BRANCH="gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}"
@@ -510,8 +512,11 @@ jobs:
             # patch 只能靠 fuzz 3 硬塞，实测会导致开机早期读 smaps_rollup 时卡死。这里先剔除这两个 hunk，
             # 稍后用适配 OKI 结构的正确实现手工插入。
             SUSFS_PATCH=50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
-            awk '/^@@/ { skip = ($0 ~ /show_smaps_rollup/) } /^(---|\+\+\+|diff )/ { skip = 0 } !skip { print }' \
-              "$SUSFS_PATCH" > "$SUSFS_PATCH.filtered" && mv "$SUSFS_PATCH.filtered" "$SUSFS_PATCH"
+            # 只有 v2.4.0 补丁需要这套适配；v2.3.0（cctv18 fork）本身已适配 OKI，直接原样应用
+            if [ "$SUSFS_NEEDS_V240" = "1" ]; then
+              awk '/^@@/ { skip = ($0 ~ /show_smaps_rollup/) } /^(---|\+\+\+|diff )/ { skip = 0 } !skip { print }' \
+                "$SUSFS_PATCH" > "$SUSFS_PATCH.filtered" && mv "$SUSFS_PATCH.filtered" "$SUSFS_PATCH"
+            fi
             if ! patch -p1 -F 3 < "$SUSFS_PATCH" > /tmp/susfs-patch.log 2>&1; then
               tail -30 /tmp/susfs-patch.log || true
               echo "::warning::susfs 内核侧补丁有 hunk 未应用（源码可能已包含或已变化）"
@@ -525,13 +530,15 @@ jobs:
               grep 'with fuzz' /tmp/susfs-patch.log || true
             fi
             cd ..
-            # 植入适配 OKI do-while 结构的 SUS_MAP 钩子（等价于上游意图：命中 sus_map 的 VMA 跳过统计）
-            perl -0pi -e 's/\t\tsmap_gather_stats\(vma, &mss, 0\);\n\t\tlast_vma_end = vma->vm_end;/\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\tgoto bypass_orig_flow;\n\t\t#endif\n\t\tsmap_gather_stats(vma, &mss, 0);\n\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nbypass_orig_flow:\n\t\t#endif\n\t\tlast_vma_end = vma->vm_end;/' ./common/fs/proc/task_mmu.c
-            if grep -q 'bypass_orig_flow' ./common/fs/proc/task_mmu.c; then
-              echo "已在 show_smaps_rollup 中植入 OKI 适配的 SUS_MAP 钩子"
-            else
-              echo "::error::smaps_rollup 钩子植入失败（OKI 源码结构可能已变化）"
-              exit 1
+            # 仅 v2.4.0 需要手工植入；v2.3.0 补丁自带的 hunk 已适配 OKI，不能重复插入（会重复定义标签）
+            if [ "$SUSFS_NEEDS_V240" = "1" ]; then
+              perl -0pi -e 's/\t\tsmap_gather_stats\(vma, &mss, 0\);\n\t\tlast_vma_end = vma->vm_end;/\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\tgoto bypass_orig_flow;\n\t\t#endif\n\t\tsmap_gather_stats(vma, &mss, 0);\n\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nbypass_orig_flow:\n\t\t#endif\n\t\tlast_vma_end = vma->vm_end;/' ./common/fs/proc/task_mmu.c
+              if grep -q 'bypass_orig_flow' ./common/fs/proc/task_mmu.c; then
+                echo "已在 show_smaps_rollup 中植入 OKI 适配的 SUS_MAP 钩子"
+              else
+                echo "::error::smaps_rollup 钩子植入失败（OKI 源码结构可能已变化）"
+                exit 1
+              fi
             fi
             # v2.4.0 契约下必须确认补丁真的提供了类型注册接口（实现体在 fs/susfs.c，头文件里没有声明），
             # 否则 sync-up 的反检测修复等于没编进去
@@ -1159,3 +1166,25 @@ jobs:
             --title "${{ env.TAG_HEAD }}-${{ env.FULL_VERSION }}" \
             --notes-file release_notes.md \
             release_zips/AnyKernel3_*.zip
+
+      - name: 仅保留最新 3 个 Release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          KEEP=3
+          PREFIX="${{ env.TAG_HEAD }}-"
+          REPO="${{ github.repository }}"
+          echo "清理前的 Release："
+          gh release list --repo "$REPO" --limit 20 || true
+          # 只统计本流水线创建的 Release（tag 前缀固定），按创建时间倒序，跳过最新 KEEP 个后再删除
+          gh api "repos/$REPO/releases?per_page=100" --jq '.[] | [.tag_name, .created_at] | @tsv' > /tmp/rels.tsv || true
+          if [ -s /tmp/rels.tsv ]; then
+            grep "^${PREFIX}" /tmp/rels.tsv | sort -k2,2r | tail -n +$((KEEP + 1)) | cut -f1 | while IFS= read -r tag; do
+              [ -n "$tag" ] || continue
+              echo "删除旧 Release：$tag"
+              gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || echo "::warning::删除 $tag 失败"
+            done
+          fi
+          echo "清理后的 Release："
+          gh release list --repo "$REPO" --limit 20 || true
