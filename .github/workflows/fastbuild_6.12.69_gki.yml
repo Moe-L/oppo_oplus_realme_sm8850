@@ -576,6 +576,13 @@ jobs:
           echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # OKI 树的 show_smaps_rollup() 是 do-while + VMA_ITERATOR 结构，与上游 v2.4.0 补丁预期的
+          # for 循环不同，两个相关 hunk 只能以 fuzz 3 硬塞进去；实测会在开机早期读 smaps_rollup 时
+          # 死循环/卡死（无限卡米）。在补丁适配完成前先关掉该功能。
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "CONFIG_KSU_SUSFS_SUS_MAP=n" >> ./common/arch/arm64/configs/gki_defconfig
+            echo "已临时关闭 CONFIG_KSU_SUSFS_SUS_MAP（规避 smaps_rollup 卡死）"
+          fi
           
       - name: 添加 KSU & 其他配置项
         run: |
