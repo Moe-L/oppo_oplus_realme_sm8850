@@ -307,6 +307,11 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
     echo "错误：KSU 需要 SUSFS v2.4.0 类型注册接口，但补丁未提供"
     exit 1
   fi
+  # 上游 kallsyms 隐藏 hunk 的变量声明在 OKI 树上可能错位，改为 for 内声明
+  if grep -q 'for (p = ksu_susfs_prefixes;' ./common/scripts/kallsyms.c 2>/dev/null; then
+    sed -i 's/for (p = ksu_susfs_prefixes;/for (const char **p = ksu_susfs_prefixes;/' ./common/scripts/kallsyms.c
+    echo ">>> 已修正 scripts/kallsyms.c 的前缀过滤循环声明"
+  fi
 else
   echo ">>> 未开启susfs，跳过susfs补丁配置..."
 fi
