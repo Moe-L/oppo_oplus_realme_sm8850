@@ -977,12 +977,30 @@ jobs:
         run: |
           echo "正在应用KP-N并修补内核..."
           cd kernel_workspace/common/out/arch/arm64/boot
-          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux
-          wget https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux
-          chmod +x ./kptools-linux
-          ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage
-          rm -f Image
-          mv oImage Image
+          # KernelSU-Next/KPatch-Next 的 latest 还停留在 0.13.5（2026-01），对 6.12.69 这类新内核
+          # 打出的 Image 会开不了机；优先用 bmax121/KernelPatch 的较新版本（含 android16-6.12），失败再回退。
+          KPM_OK=0
+          for base in \
+            "https://github.com/bmax121/KernelPatch/releases/latest/download" \
+            "https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download"; do
+            rm -f kptools-linux kpimg-linux oImage
+            if wget -q "$base/kptools-linux" -O kptools-linux && wget -q "$base/kpimg-linux" -O kpimg-linux; then
+              chmod +x ./kptools-linux
+              if ./kptools-linux -p -i ./Image -k ./kpimg-linux -o ./oImage; then
+                rm -f Image
+                mv oImage Image
+                KPM_OK=1
+                echo "KPM 工具来源：$base"
+                break
+              fi
+            fi
+            echo "::warning::KPM 工具源不可用或修补失败，尝试下一个来源：$base"
+          done
+          if [ "$KPM_OK" != "1" ]; then
+            echo "::error::KPM 修补失败（所有工具源均不可用），请关闭 kpm_enable 后重试"
+            exit 1
+          fi
+          ls -l Image
           
       - name: 克隆 AnyKernel3 并打包
         id: create_zip
