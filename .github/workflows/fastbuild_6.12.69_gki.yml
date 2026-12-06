@@ -1189,20 +1189,21 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PREFIX: ${{ env.TAG_HEAD }}-
         run: |
-          KEEP=3
-          PREFIX="${{ env.TAG_HEAD }}-"
           REPO="${{ github.repository }}"
-          echo "清理前的 Release："
-          gh release list --repo "$REPO" --limit 20 || true
-          # 只统计本流水线创建的 Release（tag 前缀固定），按创建时间倒序，跳过最新 KEEP 个后再删除
-          gh api "repos/$REPO/releases?per_page=100" --jq '.[] | [.tag_name, .created_at] | @tsv' > /tmp/rels.tsv || true
-          if [ -s /tmp/rels.tsv ]; then
-            grep "^${PREFIX}" /tmp/rels.tsv | sort -k2,2r | tail -n +$((KEEP + 1)) | cut -f1 | while IFS= read -r tag; do
-              [ -n "$tag" ] || continue
-              echo "删除旧 Release：$tag"
-              gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || echo "::warning::删除 $tag 失败"
-            done
-          fi
-          echo "清理后的 Release："
-          gh release list --repo "$REPO" --limit 20 || true
+          echo "清理前的 Release（最新在前）："
+          gh release list --repo "$REPO" --limit 30 || true
+          # 用 jq 按 createdAt 倒序，保留前 3 个，其余全部删除（含 tag）
+          gh release list --repo "$REPO" --limit 200 \
+            --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith(env.PREFIX))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            > /tmp/old_releases.txt || true
+          echo "待删除数量：$(wc -l < /tmp/old_releases.txt 2>/dev/null || echo 0)"
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            echo "删除旧 Release：$tag"
+            gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || echo "::warning::删除 $tag 失败"
+          done < /tmp/old_releases.txt
+          echo "清理后的 Release（最新在前）："
+          gh release list --repo "$REPO" --limit 10 || true
