@@ -15,8 +15,8 @@ read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
 APPLY_SUSFS=${APPLY_SUSFS:-y}
 read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
 USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
-read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, f=FinaSU, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
-KSU_BRANCH=${KSU_BRANCH:-r}
+read -p "KSU分支版本(f=FinaSU, r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：f): " KSU_BRANCH
+KSU_BRANCH=${KSU_BRANCH:-f}
 read -p "KSU源码分支/标签(可选, 回车使用默认: BakaSU/SukiSU=main, FinaSU=master, KernelSU Next=dev-susfs, KSU=main, 例如: sync-up): " KSU_SRC_BRANCH
 KSU_SRC_BRANCH=${KSU_SRC_BRANCH:-}
 read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
@@ -243,6 +243,25 @@ elif [[ "$KSU_BRANCH" == "f" || "$KSU_BRANCH" == "F" ]]; then
   KSU_ABS_DIR="$(cd ./KernelSU && pwd)"
   printf '\nccflags-y += -I%s -I%s/kernel -I%s/kernel/include\n' "$KSU_ABS_DIR" "$KSU_ABS_DIR" "$KSU_ABS_DIR" >> ./KernelSU/kernel/Kbuild
   echo ">>> 已为 FinaSU Kbuild 追加 include 路径：$KSU_ABS_DIR"
+  # v2.4.0 的 SUSFS 补丁在 fs/exec.c 引用 preinit 入口；preinit 关闭时补桩（等价于未启用 Inline 的真实实现）
+  printf '%s\n' \
+    '#include <linux/binfmts.h>' \
+    '#include <linux/fs.h>' \
+    '#include <linux/namei.h>' \
+    '' \
+    '#ifdef KSU_NO_PREINIT' \
+    'int ksu_setup_preinit_file(struct filename **filename_ptr, struct user_arg_ptr *argv_user)' \
+    '{' \
+    '	return 0;' \
+    '}' \
+    '' \
+    'int ksu_preinit_handle_post_execveat(int *fd, struct filename **filename_ptr, void *argv_user, void *envp_user, int *flags, int *retval, int *preinit_fd)' \
+    '{' \
+    '	return 0;' \
+    '}' \
+    '#endif' > ./KernelSU/kernel/preinit_stub.c
+  grep -q 'preinit_stub.o' ./KernelSU/kernel/Kbuild || printf '\nkernelsu-objs += preinit_stub.o\n' >> ./KernelSU/kernel/Kbuild
+  echo ">>> 已为 FinaSU 添加 preinit 桩"
   # FinaSU 内核校验管理器 APK 签名，Kbuild 默认值是上游占位值，必须传入 FinaSU 正式管理器的证书信息
   KSU_EXPECTED_SIZE="0x02cc"
   KSU_EXPECTED_HASH="2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458"
@@ -275,7 +294,8 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
   #   2) 仅引用 CMD_SUSFS_SET_PRIORITY_UID_FILTER → cctv18 fork 的 -dev 分支；
   #   3) 其余 → cctv18 fork 稳定分支。
   SUSFS_NEEDS_V240=0
-  if grep -Rqs 'susfs_add_sus_type' ./KernelSU ./KernelSU-Next 2>/dev/null; then
+  # 只认真正的调用点，避免仅声明/注释命中
+  if grep -rqE '^[[:space:]]*susfs_add_sus_type\(' ./KernelSU ./KernelSU-Next 2>/dev/null; then
     SUSFS_NEEDS_V240=1
     SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
     SUSFS_BRANCH="gki-android16-6.12"
@@ -294,14 +314,26 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
   cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
   cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
   cd ./common
-  if ! patch -p1 -F 3 < 50_add_susfs_in_gki-android16-6.12.patch; then
+  # 只有 v2.4.0 补丁需要这套适配；v2.3.0（cctv18 fork）自带 OKI 适配，原样应用
+  if [[ "$SUSFS_NEEDS_V240" == "1" ]]; then
+    awk '/^@@/ { skip = ($0 ~ /show_smaps_rollup/) } /^(---|\+\+\+|diff )/ { skip = 0 } !skip { print }' \
+      50_add_susfs_in_gki-android16-6.12.patch > patch.filtered && mv patch.filtered 50_add_susfs_in_gki-android16-6.12.patch
+  fi
+  if ! patch -p1 -F 3 < 50_add_susfs_in_gki-android16-6.12.patch > /tmp/susfs-patch.log 2>&1; then
+    tail -30 /tmp/susfs-patch.log || true
     echo ">>> 警告：susfs 内核侧补丁有 hunk 未应用（源码可能已包含或已变化）"
     if [[ "$SUSFS_NEEDS_V240" == "1" ]]; then
       echo "错误：v2.4.0 补丁未完整应用，SUSFS 类型注册会缺失，中止"
       exit 1
     fi
   fi
+  grep -q 'with fuzz' /tmp/susfs-patch.log && { echo ">>> 警告：以下 hunk 依靠 fuzz 落地："; grep 'with fuzz' /tmp/susfs-patch.log; }
   cd ..
+  if [[ "$SUSFS_NEEDS_V240" == "1" ]]; then
+    perl -0pi -e 's/\t\tsmap_gather_stats\(vma, &mss, 0\);\n\t\tlast_vma_end = vma->vm_end;/\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\t\tif (vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))\n\t\t\tgoto bypass_orig_flow;\n\t\t#endif\n\t\tsmap_gather_stats(vma, &mss, 0);\n\t\t#ifdef CONFIG_KSU_SUSFS_SUS_MAP\nbypass_orig_flow:\n\t\t#endif\n\t\tlast_vma_end = vma->vm_end;/' ./common/fs/proc/task_mmu.c
+    grep -q 'bypass_orig_flow' ./common/fs/proc/task_mmu.c || { echo "错误：smaps_rollup 钩子植入失败"; exit 1; }
+    echo ">>> 已植入 OKI 适配的 SUS_MAP 钩子"
+  fi
   # 实现体在 fs/susfs.c（头文件里没有声明）
   if [[ "$SUSFS_NEEDS_V240" == "1" ]] && ! grep -qs 'susfs_add_sus_type' ./common/fs/susfs.c ./common/include/linux/susfs.h; then
     echo "错误：KSU 需要 SUSFS v2.4.0 类型注册接口，但补丁未提供"
@@ -383,9 +415,13 @@ echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$DEFCONFIG_FILE"
 # 开启O2编译优化配置
 echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> "$DEFCONFIG_FILE"
 # 跳过将 uapi 标准头安装到 usr/include 以节省编译时间；
-# 但 FinaSU 的内置编译依赖 usr/include（preinit 与部分 uapi 头），必须保持 =y
+# FinaSU 只有启用 preinit 时才需要 usr/include，默认关闭便于排查卡米（PREINIT_ENABLE=y 开启）
 if [[ "$KSU_BRANCH" == [fF] ]]; then
-  echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG_FILE"
+  if [[ "${PREINIT_ENABLE:-y}" == [yY] ]]; then
+    echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG_FILE"
+  else
+    echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG_FILE"
+  fi
   echo "CONFIG_KPROBES=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KALLSYMS_ALL=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_EXT4_FS=y" >> "$DEFCONFIG_FILE"
