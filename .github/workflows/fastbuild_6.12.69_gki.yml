@@ -1077,12 +1077,16 @@ jobs:
         if: always() && inputs.ccache_debug
         uses: actions/upload-artifact@v7
         with:
+          name: ccache-debug
           path: ${{ github.workspace }}/kernel_workspace/debug.zip
           archive: false
 
       - name: 上传 ZIP 工件
         uses: actions/upload-artifact@v7
         with:
+          # 必须与 release job 里 download-artifact 的 name 保持一致（needs.build.outputs.ak3name），
+          # 否则下载会找不到工件，release job 第一步就失败 → 不会产生新 Release
+          name: ${{ steps.create_zip.outputs.ak3name }}
           path: ${{ github.workspace }}/kernel_workspace/AnyKernel*.zip
           archive: false
 
