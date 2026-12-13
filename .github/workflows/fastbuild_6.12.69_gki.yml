@@ -1106,6 +1106,15 @@ jobs:
           path: ./release_zips
           skip-decompress: true
 
+      - name: 校验工件已下载
+        run: |
+          echo "工件目录内容："
+          ls -l ./release_zips || true
+          if ! ls ./release_zips/AnyKernel3_*.zip >/dev/null 2>&1; then
+            echo "::error::release_zips 下没有 AnyKernel 包，说明工件下载失败（上传/下载的 artifact 名称不一致或构建未上传）"
+            exit 1
+          fi
+
       - name: 设置环境变量
         run: |
           CLEAN_SUB_VERSION="${{ env.SUB_VERSION }}"
@@ -1125,6 +1134,8 @@ jobs:
           echo "TIME_FORM=$TIME_FORM" >> $GITHUB_ENV
           TAG_HEAD="OPPO-OPlus-Realme-build"
           echo "TAG_HEAD=$TAG_HEAD" >> $GITHUB_ENV
+          # 本次运行的新 tag，供创建发布/校验/清理统一使用，避免各处重复拼接出现不一致
+          echo "NEW_TAG=${TAG_HEAD}-${TIME}" >> $GITHUB_ENV
           if [[ ${{ github.event.inputs.ksu_type }} == "sukisu" ]]; then
             KSU_TYPENAME="SukiSU Ultra"
           elif [[ ${{ github.event.inputs.ksu_type }} == "bakasu" ]]; then
@@ -1183,25 +1194,39 @@ jobs:
           #### ※※※刷写内核有风险，为防止出现意外导致手机变砖，在刷入内核前请务必用[KernelFlasher](https://github.com/capntrips/KernelFlasher)等软件备份boot等关键启动分区!※※※
           EOF
 
-          gh release create "${{ env.TAG_HEAD }}-${{ env.TIME }}" \
+          gh release create "$NEW_TAG" \
             --repo "${{ github.repository }}" \
             --title "${{ env.TAG_HEAD }}-${{ env.FULL_VERSION }}" \
             --notes-file release_notes.md \
             release_zips/AnyKernel3_*.zip
 
+      - name: 校验发布已创建
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$NEW_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "::error::Release $NEW_TAG 未创建成功，跳过后续清理（避免误删）"
+            exit 1
+          fi
+          echo "Release 已创建：$NEW_TAG"
+
       - name: 仅保留最新 3 个 Release
         if: success()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PREFIX: ${{ env.TAG_HEAD }}-
         run: |
           REPO="${{ github.repository }}"
+          PREFIX="${TAG_HEAD}-"
+          export PREFIX
+          echo "本次新 Release：$NEW_TAG"
           echo "清理前的 Release（最新在前）："
           gh release list --repo "$REPO" --limit 30 || true
-          # 用 jq 按 createdAt 倒序，保留前 3 个，其余全部删除（含 tag）
+          # 保留最新 3 个；并且无论如何都排除本次 NEW_TAG，避免误删刚发布的版本
           gh release list --repo "$REPO" --limit 200 \
             --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith(env.PREFIX))] | sort_by(.createdAt) | reverse | .[3:] | .[].tagName' \
+            --jq '[.[] | select(.tagName | startswith(env.PREFIX))] | sort_by(.createdAt) | reverse
+                  | .[0:3] as $keep
+                  | ((map(select(.tagName != env.NEW_TAG)) - $keep) | .[].tagName)' \
             > /tmp/old_releases.txt || true
           echo "待删除数量：$(wc -l < /tmp/old_releases.txt 2>/dev/null || echo 0)"
           while IFS= read -r tag; do
