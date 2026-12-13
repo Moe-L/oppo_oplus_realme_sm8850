@@ -1226,17 +1226,21 @@ jobs:
           echo "匹配前缀：$TAG_PREFIX"
           echo "清理前的 Release（最新在前）："
           gh release list --repo "$REPO" --limit 30 || true
-          # 排序交给 jq（不做 shell 字段解析），只输出 tag
-          gh release list --repo "$REPO" --limit 200 --json tagName,createdAt \
-            --jq 'sort_by(.createdAt) | reverse | .[].tagName' > /tmp/all_tags.txt || true
-          # NEW_TAG 固定排第一；其余只留本流水线前缀的 tag
+          # 只取 tag；排序不依赖 createdAt（gh --json 里可能为 null），
+          # 而是利用 tag 末尾的 YYMMDDHHMMSS 时间戳，字符串倒序即时间倒序
+          gh release list --repo "$REPO" --limit 200 --json tagName \
+            --jq '.[].tagName' > /tmp/all_tags.txt || true
+          # NEW_TAG 固定排第一；其余本流水线前缀的 tag 按时间倒序
           {
             echo "$NEW_TAG"
-            grep "^${TAG_PREFIX}" /tmp/all_tags.txt | grep -vxF "$NEW_TAG" || true
+            grep "^${TAG_PREFIX}" /tmp/all_tags.txt | grep -vxF "$NEW_TAG" | sort -r || true
           } > /tmp/ordered_tags.txt
-          tail -n +4 /tmp/ordered_tags.txt > /tmp/old_tags.txt || true
-          echo "保留（最新 3 个）："
+          # 保留前 3 个（最新），其余按时间**从旧到新**排序后删除，避免中途失败时先删新的
+          tail -n +4 /tmp/ordered_tags.txt | sort > /tmp/old_tags.txt || true
+          echo "保留（最新 3 个，新→旧）："
           head -n 3 /tmp/ordered_tags.txt || true
+          echo "待删除（旧→新）："
+          cat /tmp/old_tags.txt || true
           echo "待删除数量：$(wc -l < /tmp/old_tags.txt 2>/dev/null || echo 0)"
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
