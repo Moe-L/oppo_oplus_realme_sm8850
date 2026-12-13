@@ -1216,23 +1216,35 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           REPO="${{ github.repository }}"
-          PREFIX="${TAG_HEAD}-"
-          export PREFIX
+          if [ -z "$NEW_TAG" ]; then
+            echo "::error::NEW_TAG 为空，无法执行清理"
+            exit 1
+          fi
+          # 前缀直接从本次 tag 推导（去掉末尾 -TIME），不依赖 TAG_HEAD 环境变量
+          TAG_PREFIX="${NEW_TAG%-*}-"
           echo "本次新 Release：$NEW_TAG"
+          echo "匹配前缀：$TAG_PREFIX"
           echo "清理前的 Release（最新在前）："
           gh release list --repo "$REPO" --limit 30 || true
-          # 保留最新 3 个；并且无论如何都排除本次 NEW_TAG，避免误删刚发布的版本
-          gh release list --repo "$REPO" --limit 200 \
-            --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith(env.PREFIX))] | sort_by(.createdAt) | reverse
-                  | .[0:3] as $keep
-                  | ((map(select(.tagName != env.NEW_TAG)) - $keep) | .[].tagName)' \
-            > /tmp/old_releases.txt || true
-          echo "待删除数量：$(wc -l < /tmp/old_releases.txt 2>/dev/null || echo 0)"
+          # 排序交给 jq（不做 shell 字段解析），只输出 tag
+          gh release list --repo "$REPO" --limit 200 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[].tagName' > /tmp/all_tags.txt || true
+          # NEW_TAG 固定排第一；其余只留本流水线前缀的 tag
+          {
+            echo "$NEW_TAG"
+            grep "^${TAG_PREFIX}" /tmp/all_tags.txt | grep -vxF "$NEW_TAG" || true
+          } > /tmp/ordered_tags.txt
+          tail -n +4 /tmp/ordered_tags.txt > /tmp/old_tags.txt || true
+          echo "保留（最新 3 个）："
+          head -n 3 /tmp/ordered_tags.txt || true
+          echo "待删除数量：$(wc -l < /tmp/old_tags.txt 2>/dev/null || echo 0)"
           while IFS= read -r tag; do
             [ -n "$tag" ] || continue
+            [ "$tag" = "$NEW_TAG" ] && continue
             echo "删除旧 Release：$tag"
-            gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag || echo "::warning::删除 $tag 失败"
-          done < /tmp/old_releases.txt
+            if ! gh release delete "$tag" --repo "$REPO" --yes --cleanup-tag; then
+              echo "::error::删除 $tag 失败"
+            fi
+          done < /tmp/old_tags.txt
           echo "清理后的 Release（最新在前）："
           gh release list --repo "$REPO" --limit 10 || true
