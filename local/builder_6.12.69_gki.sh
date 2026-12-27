@@ -339,6 +339,73 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
     echo "错误：KSU 需要 SUSFS v2.4.0 类型注册接口，但补丁未提供"
     exit 1
   fi
+  # ===== FinaSU v2.2.0 path_hide.c 与 SUSFS 的接口兼容（Hotsteel2901/Action-Build b9f456b / FinaSU#128）=====
+  PH=""
+  for d in ./KernelSU ./KernelSU-Next; do
+    if [ -f "$d/kernel/feature/path_hide.c" ]; then PH="$d/kernel/feature/path_hide.c"; break; fi
+  done
+  if [ -n "$PH" ]; then
+    python3 - "$PH" ./common/fs/susfs.c ./common/include/linux/susfs.h <<'FINAPH_EOF'
+import os, re, sys
+ph, sc_path, sh_path = sys.argv[1:4]
+src = open(ph, encoding="utf-8").read()
+sc = open(sc_path, encoding="utf-8").read() if os.path.isfile(sc_path) else ""
+sh = open(sh_path, encoding="utf-8").read() if os.path.isfile(sh_path) else ""
+changed = False
+if sc and re.search(r"\bextern\b[^\n]*\bsusfs_is_fuse_dirent_sus_path\b", src) \
+   and "susfs_is_fuse_dirent_sus_path" not in sc and "susfs_is_fuse_dirent_sus_path" not in sh:
+    src, n = re.subn(
+        r"^[ \t]*extern[ \t]+bool[ \t]+susfs_is_fuse_dirent_sus_path\s*\(\s*struct\s+super_block\s*\*\s*(\w+)\s*,\s*u64\s+(\w+)\s*\)\s*;",
+        "/* Compat fallback (FinaSU#128): SUSFS does not define this helper. */\n"
+        "static inline bool susfs_is_fuse_dirent_sus_path(struct super_block *\\1, u64 \\2)\n"
+        "{\n"
+        "\t(void)\\1;\n"
+        "\t(void)\\2;\n"
+        "\treturn false;\n"
+        "}",
+        src, count=1, flags=re.MULTILINE)
+    if n != 1:
+        print("::error::path_hide.c susfs_is_fuse_dirent_sus_path 修补失败")
+        sys.exit(19)
+    changed = True
+    print(">>> 已为 FinaSU path_hide.c 补齐 susfs_is_fuse_dirent_sus_path 本地实现")
+if sc and re.search(r"\bbool\s+susfs_is_inode_sus_path\s*\(\s*struct\s+inode\s*\*\s*\w+\s*\)", sc) \
+   and "susfs_is_inode_sus_path(struct mnt_idmap" in src:
+    src, n_decl = re.subn(
+        r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+        r"extern bool susfs_is_inode_sus_path\(struct mnt_idmap \*idmap, struct inode \*inode\);\n"
+        r"#else\n"
+        r"extern bool susfs_is_inode_sus_path\(struct inode \*inode\);\n"
+        r"#endif",
+        "extern bool susfs_is_inode_sus_path(struct inode *inode);",
+        src, count=1)
+    src, n_call = re.subn(
+        r"#if LINUX_VERSION_CODE >= KERNEL_VERSION\(6, 6, 0\)\n"
+        r"([ \t]*)hidden = susfs_is_inode_sus_path\(file_mnt_idmap\(dir\), inode\);\n"
+        r"#else\n"
+        r"[ \t]*hidden = susfs_is_inode_sus_path\(inode\);\n"
+        r"#endif",
+        r"\1hidden = susfs_is_inode_sus_path(inode);",
+        src, count=1)
+    if (n_decl, n_call) != (1, 1):
+        print(f"::error::path_hide.c susfs_is_inode_sus_path 签名对齐失败 counts={(n_decl, n_call)}")
+        sys.exit(19)
+    changed = True
+    print(">>> 已将 FinaSU path_hide.c 的 susfs_is_inode_sus_path 对齐为单参数")
+if "LOOKUP_CACHED" in src and "defined(LOOKUP_CACHED)" not in src:
+    src, n_cached = re.subn(
+        r"^([ \t]*if \(how->resolve & RESOLVE_CACHED\)\n[ \t]*lookup \|= LOOKUP_CACHED;)$",
+        "#if defined(RESOLVE_CACHED) && defined(LOOKUP_CACHED)\n\\1\n#endif",
+        src, count=1, flags=re.MULTILINE)
+    if n_cached == 1:
+        changed = True
+        print(">>> 已为 FinaSU path_hide.c 的 RESOLVE_CACHED/LOOKUP_CACHED 添加宏保护")
+if changed:
+    open(ph, "w", encoding="utf-8").write(src)
+else:
+    print(">>> FinaSU path_hide.c 无需额外 SUSFS 兼容修补")
+FINAPH_EOF
+  fi
   # 上游 kallsyms 隐藏 hunk 的变量声明在 OKI 树上可能错位，改为 for 内声明
   if grep -q 'for (p = ksu_susfs_prefixes;' ./common/scripts/kallsyms.c 2>/dev/null; then
     sed -i 's/for (p = ksu_susfs_prefixes;/for (const char **p = ksu_susfs_prefixes;/' ./common/scripts/kallsyms.c
